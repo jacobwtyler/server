@@ -1035,6 +1035,8 @@ EXTERNAL_SOURCES: Final[set[str]] = {
     "radio",
     "airplay",
     "chromecast",
+    # third-party dlna/upnp controllers (wiim)
+    "dlna",
     # bluetooth (bluesound, musiccast)
     "bluetooth",
     # physical/analog inputs (sonos, heos, musiccast, demo)

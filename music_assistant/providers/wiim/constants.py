@@ -5,11 +5,20 @@ from music_assistant_models.player import PlayerSource
 # Player ID prefix to avoid colliding with DLNA (which uses the raw UDN)
 PLAYER_ID_PREFIX = "wiim_"
 
-# Passive sources detected via current track URI
+# Passive sources detected via current track URI or raw play mode
 SOURCE_AIRPLAY = "airplay"
 SOURCE_SPOTIFY = "spotify"
+SOURCE_DLNA = "dlna"
 SOURCE_UNKNOWN = "unknown"
 SOURCE_NETWORK = "Network"
+
+# Raw 'mode' value from the device's getPlayerStatusEx HTTP API for a
+# third-party DLNA controller pushing to the device. The SDK collapses any
+# mode it does not know to "Network", so the raw value is the only way to
+# tell MA/wiimu playback (mode 10-19) apart from an external DLNA push.
+PLAY_MODE_THIRD_PARTY_DLNA = "2"
+# getMetaInfo has no WiimHttpCommand constant in wiim==0.1.5
+HTTP_COMMAND_META_INFO = "getMetaInfo"
 
 PASSIVE_SOURCES: dict[str, PlayerSource] = {
     SOURCE_AIRPLAY: PlayerSource(
@@ -27,6 +36,14 @@ PASSIVE_SOURCES: dict[str, PlayerSource] = {
         can_play_pause=True,
         can_next_previous=True,
         can_seek=True,
+    ),
+    SOURCE_DLNA: PlayerSource(
+        id=SOURCE_DLNA,
+        name="DLNA",
+        passive=True,
+        can_play_pause=True,
+        can_next_previous=False,
+        can_seek=False,
     ),
     SOURCE_UNKNOWN: PlayerSource(
         id=SOURCE_UNKNOWN,

@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
 from music_assistant_models.player import DeviceInfo
 from wiim import PlayingStatus, WiimDevice
-from wiim.exceptions import WiimDeviceException, WiimRequestException
+from wiim.consts import MetaInfo, MetaInfoMetaData, PlayerAttribute, WiimHttpCommand
+from wiim.exceptions import (
+    WiimDeviceException,
+    WiimException,
+    WiimInvalidDataException,
+    WiimRequestException,
+)
 from wiim.models import WiimGroupRole
 
 from music_assistant.constants import create_sample_rates_config_entry
@@ -17,10 +23,13 @@ from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import Player, PlayerMedia
 
 from .constants import (
+    HTTP_COMMAND_META_INFO,
     INPUT_MODE_SOURCES,
     PASSIVE_SOURCES,
+    PLAY_MODE_THIRD_PARTY_DLNA,
     PLAYER_ID_PREFIX,
     SOURCE_AIRPLAY,
+    SOURCE_DLNA,
     SOURCE_ID_TO_INPUT_MODE,
     SOURCE_NETWORK,
     SOURCE_SPOTIFY,
@@ -89,6 +98,12 @@ class WiimPlayer(Player):
 
         self._last_logged_sdk_uri: str | None = None
         self._last_logged_sdk_status: PlayingStatus | None = None
+        self._third_party_dlna_active: bool = False
+        self._third_party_media: PlayerMedia | None = None
+        # bumped by MA playback commands so an in-flight probe cannot
+        # resurrect third-party state they just cleared
+        self._third_party_generation: int = 0
+        self._meta_info_unsupported: bool = False
 
     # --- Lifecycle ---
 
@@ -99,6 +114,7 @@ class WiimPlayer(Player):
                 self._attr_source_list.append(INPUT_MODE_SOURCES[mode_name])
         self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_AIRPLAY])
         self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_SPOTIFY])
+        self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_DLNA])
         self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_UNKNOWN])
         self._attr_needs_poll = True
         self._attr_poll_interval = 5
@@ -138,6 +154,9 @@ class WiimPlayer(Player):
         """Play media command."""
         stream_url = await self.mass.streams.resolve_stream_url(self.player_id, media)
         didl_metadata = create_didl_metadata(media, url=stream_url)
+        self._third_party_generation += 1
+        self._third_party_dlna_active = False
+        self._third_party_media = None
         self.set_current_media(
             uri=stream_url,
             title=media.title,
@@ -197,6 +216,9 @@ class WiimPlayer(Player):
         """Stop command."""
         self._attr_active_source = None
         self._attr_current_media = None
+        self._third_party_generation += 1
+        self._third_party_dlna_active = False
+        self._third_party_media = None
         try:
             await self.device.async_stop()
         except (WiimDeviceException, WiimRequestException) as err:
@@ -391,21 +413,7 @@ class WiimPlayer(Player):
             f"{PLAYER_ID_PREFIX}{m.udn}" for m in group_members if m.udn != self.device.udn
         ]
 
-        if play_mode and play_mode != SOURCE_NETWORK and play_mode in INPUT_MODE_SOURCES:
-            self._attr_active_source = INPUT_MODE_SOURCES[play_mode].id
-        elif play_mode == SOURCE_NETWORK:
-            ma_queue = self.mass.player_queues.get(self.player_id)
-            assert ma_queue is not None
-            if device_uri == "wiimu_airplay":
-                self._attr_active_source = SOURCE_AIRPLAY
-            elif device_uri.startswith("spotify:"):
-                self._attr_active_source = SOURCE_SPOTIFY
-            elif ma_queue.current_item:
-                self._attr_active_source = self.player_id
-            else:
-                self._attr_active_source = SOURCE_UNKNOWN
-        else:
-            self._attr_active_source = None
+        self._attr_active_source = self._resolve_active_source(device_uri, play_mode)
 
         source_display_name: str | None = None
         if play_mode and play_mode in INPUT_MODE_SOURCES:
@@ -418,6 +426,8 @@ class WiimPlayer(Player):
 
         if self._attr_active_source is None:
             self._attr_current_media = None
+        elif self._attr_active_source == SOURCE_DLNA and self._third_party_media:
+            self._attr_current_media = self._third_party_media
         elif is_ma_source and not sdk_has_metadata:
             # Keep the metadata play_media set until the SDK catches up.
             pass
@@ -434,6 +444,29 @@ class WiimPlayer(Player):
 
         self._log_sdk_state_change()
         self.update_state()
+
+    def _resolve_active_source(self, device_uri: str, play_mode: str | None) -> str | None:
+        """
+        Resolve the active source from the device's play mode and current URI.
+
+        :param device_uri: The media URI currently loaded on the device ("" if none).
+        :param play_mode: The device's current play mode (input source).
+        """
+        if play_mode and play_mode != SOURCE_NETWORK and play_mode in INPUT_MODE_SOURCES:
+            return INPUT_MODE_SOURCES[play_mode].id
+        if play_mode == SOURCE_NETWORK:
+            ma_queue = self.mass.player_queues.get(self.player_id)
+            assert ma_queue is not None
+            if device_uri == "wiimu_airplay":
+                return SOURCE_AIRPLAY
+            if device_uri.startswith("spotify:"):
+                return SOURCE_SPOTIFY
+            if self._third_party_dlna_active:
+                return SOURCE_DLNA
+            if ma_queue.current_item:
+                return self.player_id
+            return SOURCE_UNKNOWN
+        return None
 
     def _resolve_playback_state(
         self, device_uri: str, play_mode: str | None
@@ -494,8 +527,79 @@ class WiimPlayer(Player):
             self.logger.warning("Failed to re-subscribe for %s: %s", self._attr_name, err)
         self._update_ma_state_from_sdk_cache()
 
+    async def _refresh_third_party_dlna(self) -> None:
+        """Detect a third-party DLNA controller driving the device (raw mode 2)."""
+        media = self.device.current_media
+        device_uri = media.uri if media and media.uri else ""
+        if (
+            self.device.play_mode != SOURCE_NETWORK
+            or not self.device.supports_http_api
+            # MA's own stream URL can never be an external push, so skip the
+            # raw-mode probe entirely while MA itself is playing.
+            or device_uri.startswith(self.mass.streams.base_url)
+        ):
+            self._third_party_dlna_active = False
+            self._third_party_media = None
+            return
+        generation = self._third_party_generation
+        # The SDK maps every raw mode it does not know (including 2 =
+        # third-party DLNA) to "Network" and only refreshes it at init, so
+        # fetch the raw getPlayerStatusEx mode ourselves. Uses the SDK's
+        # private HTTP helper (same as the volume_set workaround) until the
+        # wiim-sdk exposes the raw mode publicly.
+        try:
+            status = await self.device._http_request(WiimHttpCommand.PLAYER_STATUS)
+        except WiimException as err:
+            self.logger.debug("Failed to fetch raw play mode for %s: %s", self._attr_name, err)
+            return
+        # mode 2 = external DLNA push; modes 10-19 = MA/wiimu playlist.
+        if status.get(PlayerAttribute.PLAYBACK_MODE) != PLAY_MODE_THIRD_PARTY_DLNA:
+            self._third_party_dlna_active = False
+            self._third_party_media = None
+            return
+        if generation != self._third_party_generation:
+            # An MA playback command cleared the flag while we were probing;
+            # do not resurrect the (stale) third-party state.
+            return
+        self._third_party_dlna_active = True
+        if self._meta_info_unsupported:
+            return
+        # getMetaInfo returns the real metadata of the externally pushed stream
+        # (plain JSON, not hex-encoded)
+        try:
+            meta_resp = await self.device._http_request(HTTP_COMMAND_META_INFO)
+        except WiimException as err:
+            if isinstance(err, WiimInvalidDataException):
+                # Firmware without getMetaInfo answers with plain text; stop
+                # issuing a doomed HTTP call on every poll.
+                self._meta_info_unsupported = True
+            self.logger.debug("Failed to fetch metaInfo for %s: %s", self._attr_name, err)
+            if self._third_party_media and self._third_party_media.uri != device_uri:
+                # The track changed since the metadata was captured.
+                self._third_party_media = None
+            return
+        meta = meta_resp.get(MetaInfo.METADATA) or {}
+        if not isinstance(meta, dict) or not meta.get(MetaInfoMetaData.TRACK_TITLE):
+            # No usable metadata (e.g. mid track-transition): drop any
+            # previous track's metadata rather than keep displaying it.
+            self._third_party_media = None
+            return
+        if generation != self._third_party_generation:
+            return
+        self._third_party_media = PlayerMedia(
+            uri=device_uri,
+            title=meta.get(MetaInfoMetaData.TRACK_TITLE),
+            # getMetaInfo has a plain 'artist' key (no enum member in wiim==0.1.5)
+            artist=meta.get("artist") or meta.get(MetaInfoMetaData.TRACK_SUBTITLE),
+            album=meta.get(MetaInfoMetaData.ALBUM_TITLE),
+            image_url=meta.get(MetaInfoMetaData.ALBUM_ART),
+            duration=media.duration if media else None,
+            source_id=SOURCE_DLNA,
+        )
+
     async def _sync_position(self) -> None:
         """Fetch fresh position from the device and update state."""
+        await self._refresh_third_party_dlna()
         try:
             await self.device.sync_device_duration_and_position()
         except (WiimDeviceException, WiimRequestException) as err:

@@ -5,9 +5,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import PlaybackState, PlayerFeature
 from wiim import PlayingStatus
-from wiim.exceptions import WiimDeviceException, WiimRequestException
+from wiim.exceptions import WiimDeviceException, WiimInvalidDataException, WiimRequestException
 
-from music_assistant.providers.wiim.constants import SOURCE_NETWORK
+from music_assistant.models.player import PlayerMedia
+from music_assistant.providers.wiim.constants import SOURCE_DLNA, SOURCE_NETWORK
 from music_assistant.providers.wiim.player import SDK_TO_MA_STATE, WiimPlayer
 
 
@@ -284,6 +285,212 @@ class TestSourceList:
         await player.setup()
         source_ids = [s.id for s in player._attr_source_list]
         assert "futuremode" not in source_ids
+
+
+class TestThirdPartyDlnaSource:
+    """Third-party DLNA playback (raw mode 2) must surface as the dlna source."""
+
+    def _make_player(self, provider: MagicMock, device: MagicMock) -> WiimPlayer:
+        player = WiimPlayer(provider=provider, player_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        return player
+
+    def _set_external_playback(self, device: MagicMock) -> None:
+        media = MagicMock()
+        media.uri = "http://10.0.0.5:49152/vinyl.flac"
+        media.title = None
+        media.artist = None
+        media.album = None
+        media.image_url = None
+        media.duration = None
+        device.play_mode = SOURCE_NETWORK
+        device.current_media = media
+        device.playing_status = PlayingStatus.PLAYING
+
+    def test_third_party_dlna_sets_dlna_source(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The stale MA queue item must not win while an external push is active."""
+        self._set_external_playback(mock_wiim_device)
+        player = self._make_player(mock_provider, mock_wiim_device)
+        player._third_party_dlna_active = True
+        # the MA queue still holds its last (stale) item
+        assert mock_provider.mass.player_queues.get(player.player_id).current_item
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == SOURCE_DLNA
+
+    def test_third_party_media_preferred(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The fetched getMetaInfo metadata wins over the device DIDL metadata."""
+        self._set_external_playback(mock_wiim_device)
+        player = self._make_player(mock_provider, mock_wiim_device)
+        player._third_party_dlna_active = True
+        external_media = PlayerMedia(
+            uri="http://10.0.0.5:49152/vinyl.flac",
+            title="Vinyl Session",
+            artist="Victrola Stream Pearl",
+            source_id=SOURCE_DLNA,
+        )
+        player._third_party_media = external_media
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_current_media is external_media
+
+    def test_ma_playlist_mode_keeps_queue_source(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Without the third-party flag (mode 10-19) the MA queue stays active."""
+        self._set_external_playback(mock_wiim_device)
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == player.player_id
+
+    @pytest.mark.asyncio
+    async def test_refresh_detects_mode_2(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Raw mode 2 with an external URI sets the flag and fetches metadata."""
+        self._set_external_playback(mock_wiim_device)
+        mock_provider.mass.streams.base_url = "http://192.168.1.80:8097"
+        mock_wiim_device._http_request = AsyncMock(
+            side_effect=[
+                {"mode": "2"},
+                {
+                    "metaData": {
+                        "title": "Vinyl Session",
+                        "artist": "Victrola Stream Pearl",
+                        "album": "",
+                        "albumArtURI": "http://10.0.0.5:49152/art.jpg",
+                    }
+                },
+            ]
+        )
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        await player._refresh_third_party_dlna()
+
+        assert player._third_party_dlna_active is True
+        assert player._third_party_media is not None
+        assert player._third_party_media.title == "Vinyl Session"
+        assert player._third_party_media.artist == "Victrola Stream Pearl"
+
+    @pytest.mark.asyncio
+    async def test_refresh_ignores_own_stream_url(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """MA's own stream URL is never treated as an external push."""
+        self._set_external_playback(mock_wiim_device)
+        mock_provider.mass.streams.base_url = "http://192.168.1.80:8097"
+        mock_wiim_device.current_media.uri = "http://192.168.1.80:8097/single/abc/uuid:test.flac"
+        mock_wiim_device._http_request = AsyncMock(return_value={"mode": "2"})
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        await player._refresh_third_party_dlna()
+
+        assert player._third_party_dlna_active is False
+        assert player._third_party_media is None
+        # short-circuits before issuing the raw-mode probe
+        mock_wiim_device._http_request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_refresh_clears_on_wiimu_mode(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Back on the wiimu playlist (mode 10-19) the flag and metadata clear."""
+        self._set_external_playback(mock_wiim_device)
+        mock_provider.mass.streams.base_url = "http://192.168.1.80:8097"
+        mock_wiim_device._http_request = AsyncMock(return_value={"mode": "10"})
+        player = self._make_player(mock_provider, mock_wiim_device)
+        player._third_party_dlna_active = True
+        player._third_party_media = PlayerMedia(uri="http://10.0.0.5:49152/vinyl.flac")
+
+        await player._refresh_third_party_dlna()
+
+        assert player._third_party_dlna_active is False
+        assert player._third_party_media is None
+
+    @pytest.mark.asyncio
+    async def test_meta_info_unsupported_disables_further_fetches(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A non-JSON getMetaInfo reply (old firmware) disables further attempts."""
+        self._set_external_playback(mock_wiim_device)
+        mock_provider.mass.streams.base_url = "http://192.168.1.80:8097"
+        mock_wiim_device._http_request = AsyncMock(
+            side_effect=[
+                {"mode": "2"},
+                WiimInvalidDataException("Invalid JSON response", data="unknown command"),
+                {"mode": "2"},
+            ]
+        )
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        await player._refresh_third_party_dlna()
+
+        assert player._third_party_dlna_active is True
+        assert player._meta_info_unsupported is True
+
+        await player._refresh_third_party_dlna()
+
+        # the second refresh fetched the raw status only, not getMetaInfo
+        assert mock_wiim_device._http_request.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_empty_meta_clears_previous_track(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Titleless metaData (mid track-transition) must drop the old metadata."""
+        self._set_external_playback(mock_wiim_device)
+        mock_provider.mass.streams.base_url = "http://192.168.1.80:8097"
+        mock_wiim_device._http_request = AsyncMock(side_effect=[{"mode": "2"}, {"metaData": {}}])
+        player = self._make_player(mock_provider, mock_wiim_device)
+        player._third_party_media = PlayerMedia(
+            uri="http://10.0.0.5:49152/old.flac", title="Old Track"
+        )
+
+        await player._refresh_third_party_dlna()
+
+        assert player._third_party_dlna_active is True
+        assert player._third_party_media is None
+
+    @pytest.mark.asyncio
+    async def test_ma_command_during_probe_is_not_overridden(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """State cleared by play_media/stop mid-probe must not be resurrected."""
+        self._set_external_playback(mock_wiim_device)
+        mock_provider.mass.streams.base_url = "http://192.168.1.80:8097"
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        async def status_request(_command: str) -> dict[str, str]:
+            # simulate an MA playback command landing while the probe awaits
+            player._third_party_generation += 1
+            player._third_party_dlna_active = False
+            player._third_party_media = None
+            return {"mode": "2"}
+
+        mock_wiim_device._http_request = AsyncMock(side_effect=status_request)
+
+        await player._refresh_third_party_dlna()
+
+        assert player._third_party_dlna_active is False
+        assert player._third_party_media is None
+
+    @pytest.mark.asyncio
+    async def test_setup_adds_dlna_passive_source(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """setup() should add the passive dlna source."""
+        player = WiimPlayer(provider=mock_provider, player_id="uuid:test", device=mock_wiim_device)
+        await player.setup()
+        source_ids = [s.id for s in player._attr_source_list]
+        assert SOURCE_DLNA in source_ids
 
 
 class TestErrorHandling:
