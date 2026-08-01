@@ -41,6 +41,7 @@ from music_assistant.models.music_provider import MusicProvider
 
 from .constants import (
     CONF_ENABLE_ONLINE_METADATA,
+    CONF_ENABLE_RADIO_LYRICS_LOOKUP,
     CONF_ENABLE_RADIO_METADATA_LOOKUP,
     CONF_PREFER_LOCAL_GENRES,
     CONF_THUMB_CACHE_MAX_SIZE,
@@ -138,6 +139,12 @@ class MetaDataController(
             ),
             ConfigEntry(
                 key=CONF_ENABLE_RADIO_METADATA_LOOKUP,
+                type=ConfigEntryType.BOOLEAN,
+                required=False,
+                default_value=True,
+            ),
+            ConfigEntry(
+                key=CONF_ENABLE_RADIO_LYRICS_LOOKUP,
                 type=ConfigEntryType.BOOLEAN,
                 required=False,
                 default_value=True,

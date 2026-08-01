@@ -89,10 +89,6 @@ class LrclibProvider(MetadataProvider):
 
         duration = track.duration or 0
 
-        if not duration:
-            self.logger.info("Skipping lyrics lookup for %s: No duration information", track.name)
-            return None
-
         self.logger.debug(
             "Fetching synchronized lyrics for %s by %s (%s) on lrclib.net",
             track.name,
@@ -100,16 +96,23 @@ class LrclibProvider(MetadataProvider):
             album_name,
         )
 
-        search_params = {
-            "track_name": track.name,
-            "artist_name": artist_name,
-            "album_name": album_name,
-            "duration": duration,
-        }
+        if duration:
+            search_params = {
+                "track_name": track.name,
+                "artist_name": artist_name,
+                "album_name": album_name,
+                "duration": duration,
+            }
+            self.logger.debug("Searching lyrics (sync-ed preferred) with params: %s", search_params)
+            data = await self._get_data(**search_params)
+        else:
+            # without a known duration the /get endpoint cannot match (it requires the
+            # duration to be within 2 secs), so fall back to a name-based search instead
+            # (radio streams typically only announce artist/title)
+            self.logger.debug("No duration information for %s, using name-based search", track.name)
+            data = await self._search_data(track_name=track.name, artist_name=artist_name)
 
-        self.logger.debug("Searching lyrics (sync-ed preferred) with params: %s", search_params)
-
-        if data := await self._get_data(**search_params):
+        if data:
             synced_lyrics = data.get("syncedLyrics")
 
             if synced_lyrics:
@@ -164,3 +167,28 @@ class LrclibProvider(MetadataProvider):
             # any other failure (5xx, network, malformed json) is transient — surface it as
             # ResourceTemporarilyUnavailable so callers degrade instead of caching "no lyrics"
             raise ResourceTemporarilyUnavailable("LRCLIB request failed") from err
+
+    @use_cache(3600 * 24 * 14)  # Cache for 14 days
+    @throttle_with_retries
+    async def _search_data(self, **params: Any) -> dict[str, Any] | None:
+        """Search the LRCLib API by name and return the best match, if any."""
+        headers = {"User-Agent": USER_AGENT}
+        try:
+            async with self.mass.http_session.get(
+                f"{self.api_url}/search", params=params, headers=headers
+            ) as response:
+                # 204/404 mean there are genuinely no lyrics for this track
+                if response.status in (204, 404):
+                    return None
+                response.raise_for_status()
+                results = cast("list[dict[str, Any]]", await response.json())
+        except (ClientError, TimeoutError, JSONDecodeError) as err:
+            # any other failure (5xx, network, malformed json) is transient — surface it as
+            # ResourceTemporarilyUnavailable so callers degrade instead of caching "no lyrics"
+            raise ResourceTemporarilyUnavailable("LRCLIB request failed") from err
+        # results are ordered by relevance: prefer the first match that carries
+        # synchronized lyrics, else settle for the overall first match
+        for result in results:
+            if result.get("syncedLyrics"):
+                return result
+        return results[0] if results else None

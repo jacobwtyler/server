@@ -62,6 +62,13 @@ CACHE_EXPIRATION_RADIO_ARTWORK = 86400 * 90  # 90 days
 
 CACHE_EXPIRATION_RADIO_ARTWORK_MISS = 86400 * 7  # 7 days
 
+# Radio stream lyrics cache settings
+CACHE_CATEGORY_RADIO_LYRICS = 103
+
+CACHE_EXPIRATION_RADIO_LYRICS = 86400 * 90  # 90 days
+
+CACHE_EXPIRATION_RADIO_LYRICS_MISS = 86400 * 7  # 7 days
+
 AD_DETECTION_PHRASES = ("asset link", "asset stop", "asset spot", "advert", "promo")
 
 REFRESH_INTERVAL = 60 * 60 * 24 * 90  # 90 days
@@ -71,6 +78,8 @@ CONF_ENABLE_ONLINE_METADATA = "enable_online_metadata"
 CONF_PREFER_LOCAL_GENRES = "prefer_local_genres"
 
 CONF_ENABLE_RADIO_METADATA_LOOKUP = "enable_radio_metadata_lookup"
+
+CONF_ENABLE_RADIO_LYRICS_LOOKUP = "enable_radio_lyrics_lookup"
 
 MISSING_ARTIST_METADATA_SCAN_TASK_ID = "metadata_missing_artist_metadata_scan_v2"
 

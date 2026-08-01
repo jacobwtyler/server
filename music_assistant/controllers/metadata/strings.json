@@ -16,6 +16,10 @@
       "label": "Enable artist/track artwork lookup for radio streams",
       "description": "Look up artist and track artwork for radio streams from online sources when the station provides Artist - Track metadata.\n\nWhen disabled, radio streams show only the station logo (when available)."
     },
+    "enable_radio_lyrics_lookup": {
+      "label": "Enable lyrics lookup for radio streams",
+      "description": "Look up lyrics for radio streams from (enabled) lyrics providers when the station provides Artist - Track metadata.\n\nSynchronized lyrics are preferred when available. Only used when the artist/track artwork lookup for radio streams is also enabled."
+    },
     "thumb_cache_max_size": {
       "label": "Maximum thumbnail cache size (MB)",
       "description": "Maximum total size in megabytes for the on-disk thumbnail cache.\n\nOldest thumbnails are automatically removed when this limit is exceeded."

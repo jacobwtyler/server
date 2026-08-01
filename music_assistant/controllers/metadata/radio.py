@@ -1,9 +1,9 @@
 """
-Radio stream artwork lookup for the Metadata Controller.
+Radio stream artwork and lyrics lookup for the Metadata Controller.
 
 Provides the RadioArtworkMixin, mixed into the MetaDataController, which resolves
-artist/track artwork for radio streams by matching the station's now-playing
-metadata against the local library and MusicBrainz/online metadata providers.
+artist/track artwork and lyrics for radio streams by matching the station's
+now-playing metadata against the local library and MusicBrainz/online metadata providers.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 from time import time
 from typing import TYPE_CHECKING, Any, cast
 
+from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
 from music_assistant_models.errors import (
     InvalidDataError,
@@ -30,15 +31,21 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamMetadata
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.helpers.api import api_command
 from music_assistant.helpers.compare import compare_strings, create_safe_string
+from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
 from music_assistant.helpers.tags import split_artists
 from music_assistant.helpers.util import parse_title_and_version
 
 from .constants import (
     AD_DETECTION_PHRASES,
     CACHE_CATEGORY_RADIO_ARTWORK,
+    CACHE_CATEGORY_RADIO_LYRICS,
     CACHE_EXPIRATION_RADIO_ARTWORK,
     CACHE_EXPIRATION_RADIO_ARTWORK_MISS,
+    CACHE_EXPIRATION_RADIO_LYRICS,
+    CACHE_EXPIRATION_RADIO_LYRICS_MISS,
+    CONF_ENABLE_RADIO_LYRICS_LOOKUP,
     CONF_ENABLE_RADIO_METADATA_LOOKUP,
 )
 
@@ -55,10 +62,10 @@ if TYPE_CHECKING:
 
 class RadioArtworkMixin:
     """
-    Radio stream artwork functionality for the MetaDataController.
+    Radio stream artwork and lyrics functionality for the MetaDataController.
 
     Expects to be mixed with a class providing ``mass``, ``logger``, ``domain``,
-    the ``providers`` property and the ``get_image_url`` method.
+    the ``providers`` property and the ``get_image_url`` and ``_get_track_lyrics`` methods.
     """
 
     if TYPE_CHECKING:
@@ -77,6 +84,8 @@ class RadioArtworkMixin:
             image_format: str | None = None,
             prefer_stream_server: bool = False,
         ) -> str: ...
+
+        async def _get_track_lyrics(self, track: Track) -> tuple[str | None, str | None]: ...
 
     async def get_track_metadata_by_name(
         self,
@@ -302,14 +311,10 @@ class RadioArtworkMixin:
         :param album_name: Album announced by the stream, used to refine which artwork is chosen.
         :returns: Tuple of (image_url, corrected_artist, corrected_track).
         """
-        if " / " in artist_name:
-            artist_name = artist_name.split(" / ", 1)[0].strip()
-        else:
-            artists_tuple = split_artists(artist_name)
-            artist_name = artists_tuple[0] if artists_tuple else artist_name
-
-        if any(phrase in artist_name.lower() for phrase in AD_DETECTION_PHRASES):
+        primary_artist = self._primary_radio_artist(artist_name)
+        if primary_artist is None:
             return fallback_image_url, None, None
+        artist_name = primary_artist
 
         # album_name influences which release group's artwork is chosen, so it must be
         # part of the cache key, else two albums for the same track would alias.
@@ -428,6 +433,112 @@ class RadioArtworkMixin:
                     self.mass.player_queues.signal_update(streamdetails.queue_id)
         except MusicAssistantError:
             pass
+
+    @api_command("metadata/get_stream_lyrics", required_scope=Scope.LIBRARY_READ)
+    async def get_stream_lyrics(self, queue_id: str) -> tuple[str | None, str | None]:
+        """
+        Get lyrics for the stream currently playing on the given queue.
+
+        Uses the stream's now-playing metadata (e.g. radio ICY tags) to look up
+        lyrics from the (enabled) lyrics providers, regardless of how the stream
+        metadata got updated (ICY/HLS/OGG parsing or a provider callback).
+
+        :param queue_id: The queue playing the stream.
+        :returns: Tuple of (lyrics, lrc_lyrics) if found.
+        """
+        if not self.mass.config.get_raw_core_config_value(
+            self.domain, CONF_ENABLE_RADIO_METADATA_LOOKUP, True
+        ) or not self.mass.config.get_raw_core_config_value(
+            self.domain, CONF_ENABLE_RADIO_LYRICS_LOOKUP, True
+        ):
+            # the artwork lookup option acts as the master switch for sending
+            # now-playing info of radio streams to online providers at all
+            return None, None
+        queue = self.mass.player_queues.get(queue_id)
+        current_item = queue.current_item if queue else None
+        if not current_item or not current_item.streamdetails:
+            return None, None
+        stream_metadata = current_item.streamdetails.stream_metadata
+        if not stream_metadata or not stream_metadata.artist or not stream_metadata.title:
+            return None, None
+        artist_name = self._primary_radio_artist(stream_metadata.artist)
+        if artist_name is None:
+            return None, None
+        track_name = stream_metadata.title
+        album_name = stream_metadata.album
+
+        # cache both hits and misses: radio rotation replays the same tracks many
+        # times a day and the lyrics providers should not be queried for every spin
+        album_key = create_safe_string(album_name) if album_name else ""
+        cache_key = f"{artist_name.lower()}|{track_name.lower()}|{album_key}"
+        cached_result = await self.mass.cache.get(
+            key=cache_key,
+            category=CACHE_CATEGORY_RADIO_LYRICS,
+        )
+        if cached_result is not None:
+            if cached_result == "":
+                return None, None
+            lyrics, lrc_lyrics = cached_result
+            return lyrics, lrc_lyrics
+
+        temp_artist = Artist(
+            item_id="temp",
+            provider="temp",
+            name=artist_name,
+            provider_mappings=set(),
+        )
+        temp_track = Track(
+            item_id="temp",
+            provider="temp",
+            name=track_name,
+            provider_mappings=set(),
+            duration=stream_metadata.duration or 0,
+            artists=UniqueList([temp_artist]),
+        )
+        if album_name:
+            temp_track.album = Album(
+                item_id="temp",
+                provider="temp",
+                name=album_name,
+                provider_mappings=set(),
+            )
+        lyrics, lrc_lyrics = await self._get_track_lyrics(temp_track)
+        # on-demand lookups are not stored in the library db, so normalize on the way out
+        # promoting LRC formatted text stored in the plain lyrics tag
+        lrc_lyrics = normalize_lrc_lyrics(lrc_lyrics or extract_lrc_lyrics(lyrics))
+        if lyrics or lrc_lyrics:
+            await self.mass.cache.set(
+                key=cache_key,
+                data=[lyrics, lrc_lyrics],
+                expiration=CACHE_EXPIRATION_RADIO_LYRICS,
+                category=CACHE_CATEGORY_RADIO_LYRICS,
+            )
+        else:
+            await self.mass.cache.set(
+                key=cache_key,
+                data="",
+                expiration=CACHE_EXPIRATION_RADIO_LYRICS_MISS,
+                category=CACHE_CATEGORY_RADIO_LYRICS,
+            )
+        return lyrics, lrc_lyrics
+
+    @staticmethod
+    def _primary_radio_artist(artist_name: str) -> str | None:
+        """
+        Extract the primary artist from a stream-supplied artist string.
+
+        :param artist_name: Artist name as announced by the stream.
+        :returns: The first/primary artist, or None for ad/promo inserts.
+        """
+        if " / " in artist_name:
+            artist_name = artist_name.split(" / ", 1)[0].strip()
+        else:
+            artists_tuple = split_artists(artist_name)
+            artist_name = artists_tuple[0] if artists_tuple else artist_name
+
+        if any(phrase in artist_name.lower() for phrase in AD_DETECTION_PHRASES):
+            return None
+        return artist_name
 
     @staticmethod
     def _prioritize_release_groups(
